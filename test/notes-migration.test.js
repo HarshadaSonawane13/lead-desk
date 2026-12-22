@@ -80,7 +80,9 @@ test('production state: 001-003 already applied, legacy notes have NULL content,
     assert.equal(db.prepare('SELECT content FROM notes').get().content, null);
 
     const ran = migrate(db);
-    assert.deepEqual(ran, ['004_backfill_notes_content.sql']);
+    // 004 is the first (and, at the time of Bug 5, only) migration applied; later migrations may follow.
+    assert.equal(ran[0], '004_backfill_notes_content.sql');
+    assert.ok(!ran.includes('003_notes_content.sql'));
     assert.equal(db.prepare('SELECT content FROM notes').get().content, 'legacy note');
 
     // ...and the API returns it as `text`, not null.

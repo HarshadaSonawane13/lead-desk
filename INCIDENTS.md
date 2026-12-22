@@ -192,3 +192,67 @@ Added `test/notes-migration.test.js` (6 tests; older migration states are reprod
 - Before the fix: 5 of the 6 tests failed. The test for notes added through the API passed, since that path already worked.
 - After the fix: all 6 pass.
 - Full run of `node --test test/leads.test.js test/digest.test.js test/stats.test.js test/leads-list.test.js test/access.test.js test/notes-migration.test.js`: 27 tests passed, 0 failed (this includes the Bug 1-4 tests).
+
+## Bug 6: Duplicate thank-you messages and duplicate lead records
+
+### Bug description
+The same enquiry sometimes produced more than one lead record and more than one thank-you email. The form is embedded on client sites where mobile users on slow connections often tap Send more than once.
+
+### Investigation
+- Traced the whole path: `web/src/EnquiryForm.jsx` -> `POST /api/leads` in `server/app.js` -> `leads` insert -> `server/lib/mailer.js`.
+- The frontend already generates one `submission_id` per form and resends the same id when a request fails, so repeats with the same id are expected. The Send button was never disabled while a request was in flight.
+- The backend read `submission_id` and stored it, but never used it: no lookup, and no unique constraint (`submission_id TEXT` in migration 001).
+- The handler awaited the email first and inserted the lead afterwards, so every request sent an email.
+- Reproduced with two concurrent POSTs and one sequential retry using the same `submission_id`: 3 leads and 3 emails.
+- The mailer has no timeout, retry or error handling, and the `outbox` table has no link to a lead and no status, so it cannot be used to tell whether an enquiry was already emailed. No production email provider is configured anywhere in the repository, so no provider-side idempotency is assumed.
+- Checked `created_at` before using it for the backfill. Schema guarantee: the column is `NOT NULL DEFAULT (strftime(...))` in migration 001, so a row cannot have a NULL `created_at`, and the app's insert takes the default. What was actually verified: a read-only query of the local development database (`data/lead-desk.db`, 400 seeded leads) found no NULL, empty or non-ISO values. The production database was not inspected, so the format of its existing values is assumed from the schema and the application's insert path, not verified.
+
+### Confirmed root cause
+There was no idempotency protection for enquiry submissions: nothing deduplicated on `submission_id` in the application or the database, and the email was sent before (and independently of) the insert. Any repeat (double tap, client retry after a timeout, gateway or Lambda retry, requests landing on different Lambda instances) created a new lead and a new email.
+
+### Fix applied
+- **Migration `server/migrations/005_enquiry_idempotency.sql`** (001-004 untouched):
+  - Partial unique index `idx_leads_submission_id` on `leads(submission_id) WHERE submission_id IS NOT NULL`.
+  - New columns `thank_you_claimed_at` and `thank_you_sent_at` on `leads`.
+  - Backfill `thank_you_sent_at = created_at` for existing leads that have a `submission_id` (they were already emailed), so a late retry does not email them again.
+- **`POST /api/leads`** (`server/app.js`):
+  1. Insert with `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`. A repeat resolves to the existing lead instead of inserting.
+  2. Atomically claim the email with a conditional `UPDATE` (only if not sent, and no claim younger than the 60-second lease). Only the request that wins the claim sends the email.
+  3. The email is built from the stored lead (`name`, `email`, `team` read back from the database by `leadId`), never from the current request body. A repeat `submission_id` with different details therefore cannot redirect the email, and the original lead is never updated. On success set `thank_you_sent_at`. On failure release the claim (only if it is still ours) and return `500 { error }`; the lead stays, so a retry with the same `submission_id` re-attempts the email to the original address.
+  4. The response is unchanged: `201 { id }`, with the existing lead's id for a duplicate. A blank `submission_id` is treated as "no id".
+- **`web/src/EnquiryForm.jsx`**: Send is disabled while a request is in progress, and a ref blocks a second submit before React re-renders.
+
+### Behaviour change to be aware of
+Previously a failed email meant no lead was stored. Now the lead is stored first and the request returns an error if the email fails; the lead is kept and the retry sends the email. The client sees the same failure and can retry with the same id.
+
+### Limitations
+- Delivery is at-least-once, not exactly-once. If a request sends the email but dies before recording `thank_you_sent_at`, or a send takes longer than the 60-second lease, a retry can send a second email. Provider-side idempotency keys would close this gap but the provider is not known; this needs to be revisited when it is.
+- The lease (60 seconds) is a guess: there is no mailer timeout in the code and the Lambda timeout is not visible. It should be longer than the real send timeout.
+- Duplicate protection works across Lambda instances because it relies on the shared database, but this was only tested with several app instances over one database in one process. Behaviour of the hosted SQLite service under truly parallel writers (e.g. busy errors; `openDb` sets no busy timeout) was not tested.
+- Two separate submissions with different ids and identical content (a user retyping the form) are still treated as two enquiries.
+- Existing duplicates are never modified. Migration 005 fails and rolls back (nothing changes, 005 is not recorded) if the same non-null `submission_id` already appears more than once. Check before deploying with:
+  ```sql
+  SELECT submission_id, COUNT(*) AS n, GROUP_CONCAT(id) AS lead_ids
+  FROM leads WHERE submission_id IS NOT NULL GROUP BY submission_id HAVING n > 1;
+  ```
+  Ideally run `npm run migrate` as a separate step before deploying. If migrations run at server startup, a failing 005 would stop every instance from starting.
+
+### Regression tests
+Added `test/enquiry-idempotency.test.js` (12 tests):
+- Same `submission_id` with different name, email, phone, message and team: one lead, one email to the original address with the original details, and the stored lead is unchanged.
+- Email failure on the first attempt, then a retry with the same `submission_id` but different details: the email goes to the original address with the original details, and the lead is unchanged.
+- Sequential duplicate: same lead id returned, one lead, one email, `thank_you_sent_at` recorded.
+- Concurrent duplicates (4 parallel): one lead, one email, one id.
+- Same submission hitting two app instances sharing one database: one lead, one email.
+- Email failure: error response, lead kept, claim released; retry sends exactly one email and a further retry sends none.
+- A fresh claim by another request blocks a second send; an expired claim lets a retry send.
+- Separate ids, no id, and blank ids give separate leads and separate emails.
+- Invalid enquiry: 400, no lead, no email.
+- Migration 005: backfills only leads with a `submission_id`, is not re-applied, fails safely (nothing deleted or changed, not recorded, no columns added) when duplicates exist, and the index rejects duplicate non-null ids but allows many NULLs.
+
+Also updated one assertion in `test/notes-migration.test.js` (Bug 5): it expected `migrate()` to return exactly `['004_...']`, which is no longer true now that migration 005 exists. It now checks that 004 runs first and 003 does not run again.
+
+### Verification
+- Before the fix: 8 of the first 10 new tests failed (the tests for separate submissions and for invalid enquiries describe unchanged behaviour and passed).
+- Follow-up correction (email built from the stored lead): with the old behaviour restored temporarily, the "retry after an email failure with different details" test fails (the email goes to the new address). The test with a duplicate after a successful send passes either way, because the duplicate never reaches the send step; it still guards that no second email is sent and the lead is not changed.
+- After the fix: all 12 pass. Full run of `node --test test/*.test.js`: 39 tests passed, 0 failed (including the Bug 1-5 tests). The frontend still builds with `vite build` (built to a temporary directory).

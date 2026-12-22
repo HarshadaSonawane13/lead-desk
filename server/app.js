@@ -5,6 +5,8 @@ import { runDigest } from './lib/digest.js';
 
 const TEAMS = ['sales', 'accounts'];
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+// How long a thank-you email claim blocks other requests before it is considered abandoned.
+const THANK_YOU_LEASE_MS = 60 * 1000;
 
 export function createApp({ db, mailer = createMailer(db), clock = () => new Date() } = {}) {
   const app = express();
@@ -36,18 +38,54 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
+    // A blank id means "no id": it must not collide with other blank ids.
+    const submissionId = typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null;
 
-    await mailer.send({
-      to: email,
-      subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
+    // Idempotent insert: a repeat of the same submission_id (retry, double tap, another Lambda
+    // instance) inserts nothing and resolves to the existing lead.
+    const inserted = db
+      .prepare(
+        `INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`,
+      )
+      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submissionId);
+    const leadId = inserted.changes
+      ? Number(inserted.lastInsertRowid)
+      : db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(submissionId).id;
 
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+    // Atomically claim the thank-you email: only one request wins while the claim is fresh.
+    const nowMs = clock().getTime();
+    const claimedAt = new Date(nowMs).toISOString();
+    const claim = db
+      .prepare(
+        `UPDATE leads SET thank_you_claimed_at = ?
+         WHERE id = ? AND thank_you_sent_at IS NULL
+           AND (thank_you_claimed_at IS NULL OR thank_you_claimed_at < ?)`,
+      )
+      .run(claimedAt, leadId, new Date(nowMs - THANK_YOU_LEASE_MS).toISOString());
 
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+    if (claim.changes) {
+      // Email the stored enquiry, not this request's values: a duplicate submission_id may carry
+      // different details, and the original lead is never overwritten.
+      const stored = db.prepare('SELECT name, email, team FROM leads WHERE id = ?').get(leadId);
+      try {
+        await mailer.send({
+          to: stored.email,
+          subject: 'Thanks for your enquiry',
+          body: `Hi ${stored.name}, thanks for getting in touch. Our ${stored.team} team will reply shortly.`,
+        });
+      } catch (err) {
+        // Release our claim so a retry with the same submission_id can attempt delivery again.
+        db.prepare('UPDATE leads SET thank_you_claimed_at = NULL WHERE id = ? AND thank_you_claimed_at = ?').run(
+          leadId,
+          claimedAt,
+        );
+        return res.status(500).json({ error: 'We could not send your confirmation email. Please try again.' });
+      }
+      db.prepare('UPDATE leads SET thank_you_sent_at = ? WHERE id = ?').run(new Date().toISOString(), leadId);
+    }
+
+    res.status(201).json({ id: leadId });
   });
 
   // Counted from the shared database (not process memory) so every Lambda instance agrees.
