@@ -150,3 +150,45 @@ Added `test/access.test.js` (8 tests; 6 users across both teams and roles, 8 lea
 ### Verification
 - Before the fix: 5 of the 8 tests failed (the `leadScope()` unit test, both manager list tests, the detail test and the notes test). The 3 tests describing unchanged behaviour (member lists, admin list) passed.
 - After the fix: all 8 pass. Full run of `node --test test/leads.test.js test/digest.test.js test/stats.test.js test/leads-list.test.js test/access.test.js`: 21 tests passed, 0 failed (this includes the Bug 1, 2 and 3 tests).
+
+## Bug 5: Lead notes appear empty after the latest database migration
+
+### Bug description
+After migration 003 was deployed, older notes on a lead showed up as empty paragraphs, although the lead list still counted them. Notes added after the migration looked fine.
+
+### Investigation
+- Traced the note path: `POST /api/leads/:id/notes` writes both `body` and `content` (`server/app.js`); `GET /api/leads/:id` reads `notes.content AS text`; `web/src/LeadDetail.jsx` renders `n.text`.
+- Read migrations 002 and 003. Migration 003 adds a `content` column and is meant to copy `body` into it:
+  ```sql
+  ALTER TABLE notes ADD COLUMN content TEXT;
+  UPDATE notes SET content = body WHERE content IS NOT NULL;
+  ```
+- Reproduced in a throwaway in-memory database: applied 001 and 002, inserted two notes, applied 003. Both rows had `body` filled and `content` NULL, so the API returned `text: null`.
+- Checked `server/seed.js`: it inserted notes with `body` only, so a freshly seeded database had the same problem.
+
+### Confirmed root cause
+Migration 003's backfill has an inverted condition. `ADD COLUMN` leaves `content` NULL on every existing row, so `WHERE content IS NOT NULL` matches nothing and no text is copied. Notes created before 003 therefore keep their text only in `body`, while the API reads `content`. The API query, serialization and frontend are correct for the new schema. The migration still succeeded and was recorded as applied, so it never re-runs. Because 001-003 are already applied in production, they cannot be edited.
+
+### Fix applied
+- New migration `server/migrations/004_backfill_notes_content.sql`:
+  ```sql
+  UPDATE notes SET content = body WHERE content IS NULL;
+  ```
+  It only touches rows that still have no content, never overwrites existing content, keeps `body`, drops nothing, and is safe to run again. `migrate()` applies it on the next startup/deploy.
+- `server/seed.js`: the note `INSERT` now also fills `content`, so newly seeded databases do not have empty notes.
+
+Migrations 001, 002 and 003, the API routes and the frontend are unchanged. No schema change was needed.
+
+### Regression tests
+Added `test/notes-migration.test.js` (6 tests; older migration states are reproduced by staging migration files in temp directories):
+- Migrations 001-003 are still present and 004 exists.
+- Notes created at the 002 stage keep their text after running the remaining migrations.
+- Production state (001-003 already applied, legacy notes with NULL `content`): running `migrate()` applies only 004, backfills the text, and `GET /api/leads/:id` returns it as `text`.
+- 004 does not overwrite existing `content`, keeps `body`, and a second `migrate()` does nothing and leaves the data unchanged.
+- A note added through the API after migration is returned correctly.
+- Running the seed script (with `DB_PATH` pointing to a temp database) leaves no note with empty `content`.
+
+### Verification
+- Before the fix: 5 of the 6 tests failed. The test for notes added through the API passed, since that path already worked.
+- After the fix: all 6 pass.
+- Full run of `node --test test/leads.test.js test/digest.test.js test/stats.test.js test/leads-list.test.js test/access.test.js test/notes-migration.test.js`: 27 tests passed, 0 failed (this includes the Bug 1-4 tests).
