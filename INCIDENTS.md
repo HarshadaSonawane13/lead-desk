@@ -1,0 +1,82 @@
+# Incidents
+
+## Bug 1: Late-night leads missing from the next morning's daily summary
+
+### Bug description
+Leads created late at night (and in the early hours) were missing from the daily summary email sent the next morning. The scheduler calls `POST /api/internal/digest` at 9:00 AM IST every day, and the summary is supposed to cover the whole previous calendar day in IST (00:00:00.000 to 23:59:59.999).
+
+### Investigation
+- Read `server/lib/digest.js`, the `/api/internal/digest` route in `server/app.js`, and the existing tests in `test/`.
+- Checked how `created_at` is stored: the migrations default it to a UTC ISO-8601 string (`strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`). The digest query compares it as a string against `start.toISOString()` and `end.toISOString()`, which is valid.
+- Noticed that `digestWindow()` builds its two boundaries differently:
+  - `start = new Date(`${ymd}T00:00:00`)` has no offset, so it is read in the runtime's local timezone.
+  - `end = new Date(`${ymd}T23:59:59.999+05:30`)` is explicitly IST.
+- Ran the original `digestWindow()` for a 9:00 AM IST run (`2026-03-11T03:30:00Z`) with the process timezone set to UTC:
+  - `start` = `2026-03-10T00:00:00.000Z` (05:30 IST) instead of `2026-03-09T18:30:00.000Z` (00:00 IST).
+  - `end` = `2026-03-10T18:29:59.999Z`, which was already correct.
+- Confirmed the calculation of `ymd` (which day to summarize) was correct and did not need changing.
+
+### Confirmed root cause
+The runtime timezone on AWS Lambda is UTC, even in the Mumbai region. The start of the digest window was computed from a timestamp with no offset, so it used the runtime's local timezone (UTC) while the end used IST. The window therefore started 5h30m late, and leads created between 00:00 and 05:30 IST on the target day fell outside it. The code comment ("the server runs in the Mumbai region, so local midnight is IST midnight") was wrong. The bug was hidden on developer machines whose own timezone is IST.
+
+### Fix applied
+In `server/lib/digest.js`, the start of the window now carries an explicit IST offset, like the end already did:
+
+```js
+// before
+const start = new Date(`${ymd}T00:00:00`);
+// after
+const start = new Date(`${ymd}T00:00:00.000+05:30`);
+```
+
+The comment above it was updated to say the runtime timezone must not matter. The digest email format and the response structure (`{ date, count, leads }`) are unchanged.
+
+### Regression tests
+Added `test/digest.test.js`:
+- `digestWindow` returns exactly `2026-03-09T18:30:00.000Z` to `2026-03-10T18:29:59.999Z` for a 9:00 AM IST run, with the runtime timezone set to each of UTC, Asia/Kolkata and America/New_York (3 tests).
+- `runDigest`, run under UTC against leads at the window edges, includes leads at 00:00 IST, 02:30 IST and 23:59:59.999 IST, and excludes leads at 23:59:59.999 IST the day before and 00:00 IST the day after (1 test).
+
+### Verification
+- Before the fix, the regression tests failed: the UTC and America/New_York window tests and the `runDigest` test failed. The Asia/Kolkata test passed, which is why the bug was not visible on an IST machine.
+- After the fix: 8 tests passed, 0 failed (the 4 new digest tests and the 4 existing tests in `test/leads.test.js`).
+
+## Bug 2: "Leads today" counter sometimes resets to zero on the live site
+
+### Bug description
+The dashboard's "Leads today" number intermittently dropped to 0 (or to a lower number) on the live site, but always looked right when running locally.
+
+### Investigation
+- Read the dashboard (`web/src/Dashboard.jsx`): it only polls `GET /api/stats` every 10 seconds and displays `leadsToday`. No frontend logic is involved.
+- Read `server/app.js`: the counter was a plain variable (`leadsToday`) inside `createApp()`, incremented in `POST /api/leads` and returned by `GET /api/stats`. The route never read the database. A second variable, `counterDay`, reset it using `clock().toDateString()`, which uses the runtime's local timezone.
+- Read `server/db.js` / `server/index.js`: the database is shared and persistent; the counter was the only piece of state not stored in it.
+- Wrote tests that run two app instances over one database (simulating two Lambda instances) and a "restarted" instance. All three failed with `leadsToday: 0` even though leads existed in the database.
+
+### Confirmed root cause
+The counter lived in process memory. On AWS Lambda that means:
+- A cold start (new, or thawed after being frozen/shut down) begins at 0.
+- Each concurrent instance has its own separate count, and only counts leads posted to that instance. Since requests can be routed to any instance, each 10-second poll can hit a different count, including 0.
+- "Today" was based on the runtime's local day (UTC on Lambda) rather than the IST day, so it also rolled over at the wrong time (05:30 IST).
+
+Locally there is a single long-lived process with a single counter, so it appeared to work.
+
+### Fix applied
+In `server/app.js`, the in-memory `leadsToday` / `counterDay` state and its update in `POST /api/leads` were removed. `GET /api/stats` now counts rows in the shared `leads` table whose `created_at` falls within the current IST calendar day (`00:00:00.000` to `23:59:59.999` at `+05:30`, computed from the injected `clock()`):
+
+```js
+const { count } = db
+  .prepare('SELECT COUNT(*) AS count FROM leads WHERE created_at >= ? AND created_at <= ?')
+  .get(start, end);
+res.json({ leadsToday: count });
+```
+
+The response format (`{ leadsToday: <number> }`) is unchanged. No schema, migration or frontend changes were needed.
+
+### Regression tests
+Added `test/stats.test.js` (3 tests):
+- Two instances sharing one database: leads posted to instance A are counted by instance B.
+- A cold-started instance still reports leads created before it started (no reset to zero).
+- With the runtime timezone set to UTC and the clock at 17:30 IST, only leads from the current IST day are counted (23:59:59.999 IST the previous day and 00:00 IST the next day are excluded).
+
+### Verification
+- Before the fix, all 3 new tests failed (each returned `leadsToday: 0`).
+- After the fix: 11 tests passed, 0 failed (3 new stats tests, 4 digest tests from Bug 1, 4 existing lead tests). Run with `node --test test/leads.test.js test/digest.test.js test/stats.test.js`.
