@@ -83,6 +83,15 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
         return res.status(500).json({ error: 'We could not send your confirmation email. Please try again.' });
       }
       db.prepare('UPDATE leads SET thank_you_sent_at = ? WHERE id = ?').run(new Date().toISOString(), leadId);
+    } else {
+      // Someone else holds the claim, or the email was already sent. Only the latter is "done".
+      const { thank_you_sent_at } = db.prepare('SELECT thank_you_sent_at FROM leads WHERE id = ?').get(leadId);
+      if (!thank_you_sent_at) {
+        return res.status(409).json({
+          id: leadId,
+          error: 'Your enquiry is already being processed. Please try again in a moment.',
+        });
+      }
     }
 
     res.status(201).json({ id: leadId });

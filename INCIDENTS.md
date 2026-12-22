@@ -219,7 +219,7 @@ There was no idempotency protection for enquiry submissions: nothing deduplicate
   1. Insert with `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`. A repeat resolves to the existing lead instead of inserting.
   2. Atomically claim the email with a conditional `UPDATE` (only if not sent, and no claim younger than the 60-second lease). Only the request that wins the claim sends the email.
   3. The email is built from the stored lead (`name`, `email`, `team` read back from the database by `leadId`), never from the current request body. A repeat `submission_id` with different details therefore cannot redirect the email, and the original lead is never updated. On success set `thank_you_sent_at`. On failure release the claim (only if it is still ours) and return `500 { error }`; the lead stays, so a retry with the same `submission_id` re-attempts the email to the original address.
-  4. The response is unchanged: `201 { id }`, with the existing lead's id for a duplicate. A blank `submission_id` is treated as "no id".
+  4. The success response is unchanged: `201 { id }`, with the existing lead's id for a duplicate whose email is already sent. A duplicate that cannot take the claim is looked up again: if `thank_you_sent_at` is set it gets that same `201 { id }`; if another request still holds a fresh claim (email in flight) it gets `409 { id, error }` ("already being processed, please try again in a moment") and sends nothing, so it is never reported as completed. A blank `submission_id` is treated as "no id".
 - **`web/src/EnquiryForm.jsx`**: Send is disabled while a request is in progress, and a ref blocks a second submit before React re-renders.
 
 ### Behaviour change to be aware of
@@ -238,7 +238,9 @@ Previously a failed email meant no lead was stored. Now the lead is stored first
   Ideally run `npm run migrate` as a separate step before deploying. If migrations run at server startup, a failing 005 would stop every instance from starting.
 
 ### Regression tests
-Added `test/enquiry-idempotency.test.js` (12 tests):
+Added `test/enquiry-idempotency.test.js` (14 tests):
+- Pending delivery: a mailer whose `send()` is held pending while a second request (same instance) and a third (another instance) arrive with the same `submission_id`. Both get `409` with the lead id and the "being processed" message, `send()` was called once, `thank_you_sent_at` is still NULL; after the first send is released it returns `201 { id }`, and a later repeat returns `201` with no new send.
+- If that in-flight send fails, the pending duplicate gets `409`, the original gets `500`, and a retry sends exactly one email and returns `201`.
 - Same `submission_id` with different name, email, phone, message and team: one lead, one email to the original address with the original details, and the stored lead is unchanged.
 - Email failure on the first attempt, then a retry with the same `submission_id` but different details: the email goes to the original address with the original details, and the lead is unchanged.
 - Sequential duplicate: same lead id returned, one lead, one email, `thank_you_sent_at` recorded.
@@ -256,3 +258,10 @@ Also updated one assertion in `test/notes-migration.test.js` (Bug 5): it expecte
 - Before the fix: 8 of the first 10 new tests failed (the tests for separate submissions and for invalid enquiries describe unchanged behaviour and passed).
 - Follow-up correction (email built from the stored lead): with the old behaviour restored temporarily, the "retry after an email failure with different details" test fails (the email goes to the new address). The test with a duplicate after a successful send passes either way, because the duplicate never reaches the send step; it still guards that no second email is sent and the lead is not changed.
 - After the fix: all 12 pass. Full run of `node --test test/*.test.js`: 39 tests passed, 0 failed (including the Bug 1-5 tests). The frontend still builds with `vite build` (built to a temporary directory).
+
+### Correction: duplicate arriving while the email is still pending
+The first version of the idempotent handler fell through to `201 { id }` for any request that failed to take the email claim, including one that arrived while another request was still sending. That reported success while delivery was unconfirmed (and, if the in-flight send then failed, nobody would retry). The handler now separates the two cases as described in step 4 of the fix: already sent -> `201`, still pending -> `409`. The frontend shows the `error` text of a non-2xx response, so a user who hits this sees the message and can resend; the same `submission_id` is reused so no duplicate is created.
+
+Three earlier tests had encoded the old behaviour (they expected `201` for requests that raced a pending send): the concurrent-duplicates test, the two-instances test and the fresh-claim test. They now accept `201` or `409` for racing requests (exactly the requests that send get `201`), require at least one `201`, and the fresh-claim test expects `409`. The 60-second lease, retry after failure, stored-lead details and the unique index are unchanged.
+
+Verification: before the change the new pending-delivery test failed (`409` expected, `201` received). After: `npm test` -> 41 tests passed, 0 failed.

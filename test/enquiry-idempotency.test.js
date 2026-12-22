@@ -77,13 +77,116 @@ test('sequential duplicate submission returns the existing lead and sends one em
   }
 });
 
+test('a duplicate that arrives while the first email is still in flight is not reported as complete', async () => {
+  const db = freshDb();
+  // A mailer whose send() stays pending until the test releases it.
+  let release;
+  let markStarted;
+  const started = new Promise((r) => (markStarted = r));
+  const gate = new Promise((r) => (release = r));
+  const mailer = {
+    sent: [],
+    calls: 0,
+    async send(msg) {
+      mailer.calls++;
+      markStarted();
+      await gate;
+      mailer.sent.push(msg);
+    },
+  };
+  const a = await startInstance(db, { mailer });
+  const b = await startInstance(db, { mailer: fakeMailer() }); // another Lambda instance
+  try {
+    const firstPromise = a.post(enquiry({ submission_id: 'sub-p' }));
+    await started; // the first request holds the claim and is waiting on mailer.send()
+    const leadId = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get('sub-p').id;
+    const row = () => db.prepare('SELECT thank_you_claimed_at AS c, thank_you_sent_at AS s FROM leads WHERE id = ?').get(leadId);
+    assert.ok(row().c);
+    assert.equal(row().s, null);
+
+    const sameInstance = await a.post(enquiry({ submission_id: 'sub-p' }));
+    const otherInstance = await b.post(enquiry({ submission_id: 'sub-p' }));
+    for (const res of [sameInstance, otherInstance]) {
+      assert.equal(res.status, 409); // pending: must not look like a completed 201
+      assert.equal(res.body.id, leadId);
+      assert.match(res.body.error, /being processed/i);
+    }
+    assert.equal(mailer.calls, 1); // no second send attempted
+    assert.equal(b.mailer.sent.length, 0);
+    assert.equal(row().s, null); // still not recorded as sent
+    assert.equal(leadCount(db, 'sub-p'), 1);
+
+    release(); // the first send completes
+    const first = await firstPromise;
+    assert.equal(first.status, 201);
+    assert.deepEqual(first.body, { id: leadId });
+    assert.ok(row().s);
+
+    // Now the email really is done: a repeat is a normal 201 and sends nothing.
+    const afterwards = await a.post(enquiry({ submission_id: 'sub-p' }));
+    assert.equal(afterwards.status, 201);
+    assert.deepEqual(afterwards.body, { id: leadId });
+    assert.equal(mailer.calls, 1);
+    assert.equal(mailer.sent.length, 1);
+    assert.equal(b.mailer.sent.length, 0);
+  } finally {
+    release();
+    await a.close();
+    await b.close();
+  }
+});
+
+test('if the in-flight send fails, the pending duplicate can retry and the email goes out once', async () => {
+  const db = freshDb();
+  let rejectFirst;
+  let markStarted;
+  const started = new Promise((r) => (markStarted = r));
+  const gate = new Promise((_, rej) => (rejectFirst = rej));
+  gate.catch(() => {});
+  const mailer = {
+    sent: [],
+    calls: 0,
+    async send(msg) {
+      mailer.calls++;
+      if (mailer.calls === 1) {
+        markStarted();
+        await gate; // rejects when released
+      }
+      mailer.sent.push(msg);
+    },
+  };
+  const a = await startInstance(db, { mailer });
+  try {
+    const firstPromise = a.post(enquiry({ submission_id: 'sub-q' }));
+    await started;
+    const pending = await a.post(enquiry({ submission_id: 'sub-q' }));
+    assert.equal(pending.status, 409);
+
+    rejectFirst(new Error('provider unavailable'));
+    assert.equal((await firstPromise).status, 500);
+
+    const retry = await a.post(enquiry({ submission_id: 'sub-q' }));
+    assert.equal(retry.status, 201);
+    assert.equal(retry.body.id, pending.body.id);
+    assert.equal(mailer.sent.length, 1);
+    assert.equal(leadCount(db, 'sub-q'), 1);
+  } finally {
+    rejectFirst(new Error('cleanup')); // never leave the first request hanging
+    await a.close();
+  }
+});
+
 test('concurrent duplicate submissions create one lead and send one email', async () => {
   const db = freshDb();
   const a = await startInstance(db);
   try {
     const results = await Promise.all([1, 2, 3, 4].map(() => a.post(enquiry({ submission_id: 'sub-c' }))));
-    assert.ok(results.every((r) => r.status === 201));
+    // The request that sent the email gets 201; ones that raced it while it was pending get 409.
+    assert.ok(results.every((r) => r.status === 201 || r.status === 409));
+    assert.equal(results.filter((r) => r.status === 201).length >= 1, true);
     assert.equal(new Set(results.map((r) => r.body.id)).size, 1);
+    const afterwards = await a.post(enquiry({ submission_id: 'sub-c' }));
+    assert.equal(afterwards.status, 201);
     assert.equal(leadCount(db, 'sub-c'), 1);
     assert.equal(a.mailer.sent.length, 1);
   } finally {
@@ -97,7 +200,8 @@ test('the same submission hitting two instances sharing one database sends one e
   const b = await startInstance(db);
   try {
     const results = await Promise.all([a.post(enquiry({ submission_id: 'sub-x' })), b.post(enquiry({ submission_id: 'sub-x' }))]);
-    assert.ok(results.every((r) => r.status === 201));
+    assert.ok(results.every((r) => r.status === 201 || r.status === 409));
+    assert.ok(results.some((r) => r.status === 201));
     assert.equal(results[0].body.id, results[1].body.id);
     assert.equal(leadCount(db, 'sub-x'), 1);
     assert.equal(a.mailer.sent.length + b.mailer.sent.length, 1);
@@ -149,7 +253,8 @@ test('a fresh claim by another request blocks a second send; an expired claim le
       first.body.id,
     );
     const blocked = await a.post(enquiry({ submission_id: 'sub-l' }));
-    assert.equal(blocked.status, 201);
+    assert.equal(blocked.status, 409); // email still pending: not reported as complete
+    assert.equal(blocked.body.id, first.body.id);
     assert.equal(a.mailer.sent.length, 1); // no second email while the claim is fresh
 
     // The other instance died: its claim is now 10 minutes old.
