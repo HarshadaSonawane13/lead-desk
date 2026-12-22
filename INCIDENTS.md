@@ -118,3 +118,35 @@ Added `test/leads-list.test.js` (300 seeded leads with owners and notes; stateme
 ### Verification
 - Before the fix: the query-count test failed (502 queries); the behaviour test passed, as it describes existing behaviour.
 - After the fix: both new tests pass. Full run of `node --test test/leads.test.js test/digest.test.js test/stats.test.js test/leads-list.test.js`: 13 tests passed, 0 failed.
+
+## Bug 4: Sales manager can see Accounts team leads
+
+### Bug description
+A manager in the sales team could see leads belonging to the accounts team (and an accounts manager could see sales leads).
+
+### Investigation
+- Read `leadScope()` in `server/lib/access.js`. Its comment states the intended rules: admin sees every lead, manager sees every lead in their team, member sees leads in their team that are assigned to them or unassigned.
+- The code handled `admin` and `manager` together and returned `{ where: '1 = 1' }` (no filter), so managers were not limited to their team. The member branch was correct.
+- Checked every use of `leadScope()` and every route that touches leads in `server/app.js`. Only `GET /api/leads` used it. `GET /api/leads/:id` and `POST /api/leads/:id/notes` only required a signed-in user and looked leads up by id alone.
+- Confirmed with tests (see below) that fail on the original code.
+
+### Confirmed root cause
+1. `leadScope()` gave managers the same unrestricted scope as admins, so the list showed leads from all teams.
+2. The lead detail and add-note routes never applied `leadScope()`, so any signed-in user (managers and members included) could read any lead and its notes, or add a note to it, from any team, by id. Fixing only the list would have left leads reachable by id.
+
+### Fix applied
+- `server/lib/access.js`: admin keeps `1 = 1`; manager now gets `leads.team = ?` with their team; the member rule is unchanged.
+- `server/app.js`: `GET /api/leads/:id` and `POST /api/leads/:id/notes` now look the lead up with `AND ${scope.where}` from `leadScope(req.user)`. A lead that is out of scope returns the same 404 as a missing lead, so its existence is not revealed, and no note is written.
+
+Response formats, the list query from Bug 3, and all other routes are unchanged. No schema, migration or frontend change was needed.
+
+### Regression tests
+Added `test/access.test.js` (8 tests; 6 users across both teams and roles, 8 leads with different owners and some unassigned):
+- `leadScope()` output for admin, manager and member.
+- List: sales manager sees only sales leads; accounts manager sees only accounts leads; sales and accounts members see only their team's own/unassigned leads; admin sees both teams.
+- Detail route: 200 for in-scope leads, 404 for other-team leads and for other members' leads, 404 for a missing lead; admin can open any lead.
+- Notes route: 201 for in-scope leads (including admin on any team), 404 for out-of-scope leads, and the number of notes in the database does not change after the 404s.
+
+### Verification
+- Before the fix: 5 of the 8 tests failed (the `leadScope()` unit test, both manager list tests, the detail test and the notes test). The 3 tests describing unchanged behaviour (member lists, admin list) passed.
+- After the fix: all 8 pass. Full run of `node --test test/leads.test.js test/digest.test.js test/stats.test.js test/leads-list.test.js test/access.test.js`: 21 tests passed, 0 failed (this includes the Bug 1, 2 and 3 tests).
