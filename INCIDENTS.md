@@ -80,3 +80,41 @@ Added `test/stats.test.js` (3 tests):
 ### Verification
 - Before the fix, all 3 new tests failed (each returned `leadsToday: 0`).
 - After the fix: 11 tests passed, 0 failed (3 new stats tests, 4 digest tests from Bug 1, 4 existing lead tests). Run with `node --test test/leads.test.js test/digest.test.js test/stats.test.js`.
+
+## Bug 3: Leads list is slow with a few hundred leads
+
+### Bug description
+The Leads page took several seconds to load once there were a few hundred leads on the live site, but was instant locally.
+
+### Investigation
+- Read `web/src/LeadList.jsx`: a single `GET /api/leads` fetch and a plain table render, with no client-side filtering or sorting. Not the cause.
+- Read `server/lib/access.js`: `leadScope()` only builds the `WHERE` clause. Not the cause.
+- Read `GET /api/leads` in `server/app.js`: after the main `SELECT`, it ran two more queries for every lead (the owner's name from `users`, and `COUNT(*)` from `notes`).
+- Measured it with a test that counts executed statements for 300 leads: 502 queries for one request.
+
+### Confirmed root cause
+An N+1 query pattern in `GET /api/leads`: 2N+1 queries for N leads. Each query on the hosted SQLite takes about 10ms, so 300 leads meant roughly 600 queries, or about 6 seconds, growing linearly with the number of leads. Locally the queries take microseconds, so the problem was invisible.
+
+### Fix applied
+In `server/app.js`, the list is now a single query that joins the owner name and a grouped notes count:
+
+```sql
+SELECT leads.*, users.name AS owner_name, COALESCE(nc.count, 0) AS notes_count
+FROM leads
+LEFT JOIN users ON users.id = leads.owner_id
+LEFT JOIN (SELECT lead_id, COUNT(*) AS count FROM notes GROUP BY lead_id) nc ON nc.lead_id = leads.id
+WHERE <scope.where>
+ORDER BY leads.created_at DESC
+```
+
+The `leadScope()` function is still used unchanged to build the `WHERE` clause, and the ordering and response shape (all lead columns, then `owner_name` and `notes_count`) are unchanged. No schema, migration or frontend change was needed.
+
+### Regression tests
+Added `test/leads-list.test.js` (300 seeded leads with owners and notes; statements are counted by wrapping the database):
+- `GET /api/leads` uses at most 3 queries (user lookup plus the list query) regardless of lead count.
+- The result keeps newest-first ordering, `owner_name` (null when unassigned), `notes_count` (0 when no notes), the field order, the admin view (all leads) and the member view (only own or unassigned leads in their team).
+- Not covered: manager access is not tested. The manager scope is unchanged because the query still takes its `WHERE` clause from `leadScope()`, but no test verifies it. Separately, `leadScope()` currently returns every lead for managers although its comment says "every lead in their team". That discrepancy is outside the scope of Bug 3 and was left as it is.
+
+### Verification
+- Before the fix: the query-count test failed (502 queries); the behaviour test passed, as it describes existing behaviour.
+- After the fix: both new tests pass. Full run of `node --test test/leads.test.js test/digest.test.js test/stats.test.js test/leads-list.test.js`: 13 tests passed, 0 failed.
